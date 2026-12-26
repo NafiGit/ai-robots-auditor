@@ -1,5 +1,9 @@
 # ai-robots-auditor
 
+![Blanket block audit showing all eight AI bots blocked](docs/blanket-block.png)
+
+![Allow search, block training audit showing only training bots blocked](docs/allow-search-block-training.png)
+
 AI companies run several crawlers with different jobs: some collect training data, some index
 pages for search, some fetch a page because a user asked. Each has its own `User-agent` token, so
 it is easy to block more (or less) than you meant. This tool reads a robots.txt and shows, for
