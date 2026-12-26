@@ -1,0 +1,3 @@
+# Demo data: blocks every crawler that honors robots.txt
+User-agent: *
+Disallow: /
