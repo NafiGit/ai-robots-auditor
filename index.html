@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Robots Auditor</title>
+<style>
+  :root { --bg:#0e0d0b; --panel:#171510; --gold:#d4af37; --text:#ece6d6; --dim:#a79f8a; --line:#3a3320; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,sans-serif; }
+  main { max-width:960px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { color:var(--gold); margin:0 0 4px; }
+  p { color:var(--dim); }
+  label { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:6px; }
+  .badge { border:1px solid var(--gold); color:var(--gold); border-radius:999px; padding:0 10px; font-size:13px; }
+  textarea { width:100%; min-height:200px; background:var(--panel); color:var(--text); border:1px solid var(--line);
+             border-radius:8px; padding:12px; font:14px/1.5 ui-monospace,monospace; resize:vertical; }
+  textarea:focus, button:focus-visible { outline:2px solid var(--gold); }
+  button { margin:12px 0 20px; background:var(--gold); color:#14110a; border:0; border-radius:8px;
+           padding:10px 28px; font-size:16px; font-weight:700; cursor:pointer; }
+  .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:8px; background:var(--panel); }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--gold); }
+  tr:last-child td { border-bottom:0; }
+  .allowed { color:#8fcf7a; font-weight:700; }
+  .blocked { color:#f08c6c; font-weight:700; }
+</style>
+</head>
+<body>
+<main>
+  <h1>AI Robots Auditor</h1>
+  <p>Paste a robots.txt to see which AI crawlers it lets fetch the path <code>/</code>. Everything runs in this page.</p>
+  <label for="robots">robots.txt <span class="badge">Prefilled sample is demo data</span></label>
+  <textarea id="robots" spellcheck="false"># Demo data: blocks every crawler that honors robots.txt
+User-agent: *
+Disallow: /
+</textarea>
+  <button id="run" type="button">Audit</button>
+  <div class="scroll">
+    <table aria-live="polite">
+      <thead><tr><th>Bot</th><th>Purpose</th><th>Root /</th><th>Group</th><th>Deciding rule</th><th>Caveat</th></tr></thead>
+      <tbody id="results"></tbody>
+    </table>
+  </div>
+  <p id="note"></p>
+  <p>robots.txt is a request, not access control. User-triggered fetchers may ignore it.</p>
+</main>
+
+<script id="engine">
+// Mirrors audit.py. No DOM access here, so the tests can run it under Node.
+const PATH = "/";
+const BOTS = [
+  ["GPTBot", "training", ""],
+  ["OAI-SearchBot", "search", ""],
+  ["ChatGPT-User", "user fetch", "robots.txt may not apply"],
+  ["ClaudeBot", "training", ""],
+  ["Claude-SearchBot", "search", ""],
+  ["Claude-User", "user fetch", ""],
+  ["PerplexityBot", "search", ""],
+  ["Perplexity-User", "user fetch", "generally ignores robots.txt"],
+];
+
+const strip = s => s.replace(/^[ \t\f\v]+|[ \t\f\v]+$/g, "");
+
+function parse(text) {
+  const groups = [];
+  let group = null, collecting = false;
+  text.replace(/^\uFEFF+/, "").split(/\r\n|\r|\n/).forEach((raw, i) => {
+    const line = raw.split("#")[0];
+    const colon = line.indexOf(":");
+    if (colon < 0) return;
+    const key = strip(line.slice(0, colon)).toLowerCase();
+    const value = strip(line.slice(colon + 1));
+    if (key === "user-agent") {
+      if (!collecting) {
+        group = { agents: [], rules: [] };
+        groups.push(group);
+        collecting = true;
+      }
+      group.agents.push(strip(value.split("/")[0]).toLowerCase());
+    } else if ((key === "allow" || key === "disallow") && group) {
+      collecting = false;
+      group.rules.push([key, value, i + 1]);
+    }
+  });
+  return groups;
+}
+
+const usable = p => p.startsWith("/") || p.startsWith("*");
+
+function matches(pattern, path) {
+  if (!usable(pattern)) return false;
+  const anchored = pattern.endsWith("$");
+  const body = anchored ? pattern.slice(0, -1) : pattern;
+  const regex = body.split(/\*+/)
+    .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join(".*");
+  return new RegExp("^" + regex + (anchored ? "$" : "")).test(path);
+}
+
+function evaluate(groups, token) {
+  const name = token.toLowerCase();
+  let groupName = token;
+  let selected = groups.filter(g => g.agents.includes(name));
+  if (!selected.length) {
+    groupName = "*";
+    selected = groups.filter(g => g.agents.includes("*"));
+  }
+  if (!selected.length) groupName = null;
+
+  const rules = selected.flatMap(g => g.rules);
+  let best = null;
+  for (const [kind, pattern, line] of rules) {
+    if (!matches(pattern, PATH)) continue;
+    const length = new TextEncoder().encode(pattern).length;
+    const wins = !best || length > best.length ||
+      (length === best.length && kind === "allow" && best.kind !== "allow");
+    if (wins) best = { kind, pattern, line, length };
+  }
+  return {
+    allowed: !best || best.kind === "allow",
+    group: groupName,
+    rule: best ? (best.kind === "allow" ? "Allow: " : "Disallow: ") + best.pattern : null,
+    line: best ? best.line : null,
+    other_path_rules: rules.some(([, p]) => usable(p) && !["/", "/*", "*"].includes(p)),
+  };
+}
+
+function audit(text) {
+  const groups = parse(text);
+  return BOTS.map(([bot, purpose, caveat]) => ({ bot, purpose, caveat, ...evaluate(groups, bot) }));
+}
+</script>
+<script>
+function render() {
+  const results = audit(document.getElementById("robots").value);
+  const body = document.getElementById("results");
+  body.textContent = "";
+  for (const r of results) {
+    const row = body.insertRow();
+    const cells = [
+      r.bot, r.purpose, r.allowed ? "ALLOWED" : "BLOCKED", r.group || "none",
+      r.rule ? `${r.rule} (line ${r.line})` : "none (default allow)", r.caveat || "-",
+    ];
+    cells.forEach((value, i) => {
+      const cell = row.insertCell();
+      cell.textContent = value;  // never innerHTML: the input is untrusted
+      if (i === 2) cell.className = r.allowed ? "allowed" : "blocked";
+    });
+  }
+  const partial = results.filter(r => r.other_path_rules).map(r => r.bot);
+  document.getElementById("note").textContent = partial.length
+    ? `Verdicts cover "/" only. Other paths may differ for: ${partial.join(", ")}` : "";
+}
+document.getElementById("run").addEventListener("click", render);
+render();
+</script>
+</body>
+</html>
